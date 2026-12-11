@@ -30,11 +30,16 @@ fi
 
 if [ ! -x llvm-project/build-native/bin/clang-tblgen ]; then
   echo "== building native tablegens (-j$JOBS, ~5 min)"
+  CCACHE_ARGS=()
+  if command -v ccache >/dev/null 2>&1; then
+    CCACHE_ARGS=(-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
+  fi
   cmake -G Ninja -S llvm-project/llvm -B llvm-project/build-native \
     -DCMAKE_BUILD_TYPE=Release \
     -DLLVM_ENABLE_PROJECTS=clang \
     -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_EXAMPLES=OFF \
-    -DLLVM_ENABLE_ZLIB=OFF -DLLVM_ENABLE_TERMINFO=OFF
+    -DLLVM_ENABLE_ZLIB=OFF -DLLVM_ENABLE_TERMINFO=OFF \
+    "${CCACHE_ARGS[@]}"
   cmake --build llvm-project/build-native --target llvm-tblgen clang-tblgen -j"$JOBS"
 fi
 
