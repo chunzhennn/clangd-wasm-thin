@@ -1,6 +1,6 @@
 {
   "name": "clangd-wasm-thin",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "clangd 21 for the browser, 36.9 MB instead of 121 MB",
