@@ -22,7 +22,18 @@ echo "== wasm-opt -Oz ($(basename "$IN"))"
 time "$WASM_OPT" "$IN" -Oz --all-features -o "$OUT_FILE"
 
 # decimal MB, matching the numbers in the README
-sz() { ls -l "$1" | awk '{printf "%.1f MB (%.1f MiB)", $5/1000000, $5/1048576}'; }
-gz() { gzip -9 -c "$1" | wc -c | awk '{printf "%.1f MB (%.1f MiB)", $1/1000000, $1/1048576}'; }
-echo "   raw : $(sz "$IN") -> $(sz "$OUT_FILE")"
-echo "   gzip: $(gz "$IN") -> $(gz "$OUT_FILE")"
+fmt_sz() { awk -v n="$1" 'BEGIN{printf "%.1f MB (%.1f MiB)", n/1000000, n/1048576}'; }
+sz() { fmt_sz "$(wc -c < "$1")"; }
+gz() { fmt_sz "$(gzip -9 -c "$1" | wc -c)"; }
+br() {
+  if command -v brotli >/dev/null 2>&1; then
+    fmt_sz "$(brotli -q 9 -c "$1" | wc -c)"
+  elif command -v node >/dev/null 2>&1; then
+    fmt_sz "$(node -e 'const fs=require("fs"),z=require("zlib");console.log(z.brotliCompressSync(fs.readFileSync(process.argv[1]),{params:{[z.constants.BROTLI_PARAM_QUALITY]:9}}).length)' "$1")"
+  else
+    echo "n/a"
+  fi
+}
+echo "   raw   : $(sz "$IN") -> $(sz "$OUT_FILE")"
+echo "   gzip  : $(gz "$IN") -> $(gz "$OUT_FILE")"
+echo "   brotli: $(br "$OUT_FILE")"

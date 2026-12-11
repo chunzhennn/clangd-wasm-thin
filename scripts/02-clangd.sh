@@ -48,6 +48,9 @@ fi
 COMMON=(
   -G Ninja -S "$SRC" -B "$BUILD"
   -DCMAKE_BUILD_TYPE=MinSizeRel
+  -DCMAKE_C_FLAGS_MINSIZEREL="-Oz -DNDEBUG"
+  -DCMAKE_CXX_FLAGS_MINSIZEREL="-Oz -DNDEBUG"
+  -DLLVM_ENABLE_LTO=Thin
   -DLLVM_TARGET_ARCH=wasm32-emscripten
   -DLLVM_DEFAULT_TARGET_TRIPLE=wasm32-wasi
   -DLLVM_TARGETS_TO_BUILD=WebAssembly
@@ -79,7 +82,7 @@ CXXFLAGS="-pthread -Dwait4=__syscall_wait4"
 
 [ -x "$ROOT/llvm-project/build-native/bin/clang-tblgen" ] || die "native tablegens missing, run scripts/01-toolchain.sh first"
 
-# --- pass 1: build once to get clang's builtin headers -----------------------
+# --- pass 1: generate clang's builtin headers --------------------------------
 if [ ! -f "$BUILD/CMakeCache.txt" ]; then
   echo "== pass 1: configure"
   emcmake cmake "${COMMON[@]}" \
@@ -87,24 +90,49 @@ if [ ! -f "$BUILD/CMakeCache.txt" ]; then
     -DCMAKE_EXE_LINKER_FLAGS="-pthread -s ENVIRONMENT=worker -s NO_INVOKE_RUN"
 fi
 
-if [ ! -f "$BUILD/bin/clangd.wasm" ] && [ ! -f "$BUILD/bin/clangd" ]; then
-  echo "== pass 1: build (-j$JOBS, ~20 min)"
-  cmake --build "$BUILD" --target clangd -j"$JOBS"
+CLANG_INC="$BUILD/lib/clang/$LLVM_VER_MAJOR/include"
+if [ ! -f "$CLANG_INC/stddef.h" ]; then
+  echo "== pass 1: generate clang builtin headers (-j$JOBS)"
+  cmake --build "$BUILD" --target clang-resource-headers -j"$JOBS"
 fi
 
-echo "== copying clang builtin headers into the staged sysroot"
-cp -r "$BUILD"/lib/clang/"$LLVM_VER_MAJOR"/include/* "$STAGE"/
+echo "== copying wasm32-wasi clang builtin headers into the staged sysroot"
+# Drop non-Wasm arch/GPU intrinsics (x86 AVX/SSE, PPC, OpenCL/HLSL, Hexagon,
+# MIPS/LoongArch, ARM/RISC-V) that cannot be used on wasm32-wasi (~7.4 MB).
+find "$STAGE" -mindepth 1 -maxdepth 1 ! -name wasm32-wasi -exec rm -rf {} +
+BUILTIN_HEADERS=(
+  __stdarg_*.h __stddef_*.h
+  float.h inttypes.h iso646.h limits.h
+  stdalign.h stdarg.h stdatomic.h stdbool.h stdckdint.h stdcountof.h
+  stddef.h stdint.h stdnoreturn.h tgmath.h unwind.h vadefs.h varargs.h
+  wasm_simd128.h
+)
+for pat in "${BUILTIN_HEADERS[@]}"; do
+  for f in "$CLANG_INC"/$pat; do
+    [ -e "$f" ] && cp "$f" "$STAGE/"
+  done
+done
 echo "   staged sysroot: $(du -sh "$STAGE" | cut -f1)"
 
-# --- pass 2: relink with the final flags ------------------------------------
+# --- pass 2: build & link with the final flags -------------------------------
 LINKER="-pthread -s ENVIRONMENT=worker -s NO_INVOKE_RUN -s EXIT_RUNTIME"
 LINKER="$LINKER -s INITIAL_MEMORY=$INITIAL_MEMORY -s ALLOW_MEMORY_GROWTH -s MAXIMUM_MEMORY=4GB"
 LINKER="$LINKER -s STACK_SIZE=256kB -s EXPORTED_RUNTIME_METHODS=FS,callMain"
 LINKER="$LINKER -s MODULARIZE -s EXPORT_ES6 -s WASM_BIGINT"
 LINKER="$LINKER -s PTHREAD_POOL_SIZE='Math.max(navigator.hardwareConcurrency, 8)'"
+LINKER="$LINKER -Wl,--thinlto-cache-dir=$BUILD/lto.cache"
 case "$VARIANT" in
-  jspi)     LINKER="$LINKER -s JSPI" ;;
-  asyncify) LINKER="$LINKER -s ASYNCIFY" ;;
+  jspi)
+    LINKER="$LINKER -s JSPI"
+    ;;
+  asyncify)
+    # Only the synchronous stdin-read call chain (main -> clangdMain ->
+    # ClangdLSPServer::run -> Transport::loop -> JSONTransport) can suspend on
+    # waitForStdin(); ignoring unrelated indirect calls avoids instrumenting
+    # all 40,000+ functions in clangd.
+    LINKER="$LINKER -s ASYNCIFY -s ASYNCIFY_IGNORE_INDIRECT"
+    LINKER="$LINKER -s ASYNCIFY_ADD='["main","*clangdMain*","*PathMappingTransport::loop*"]'"
+    ;;
 esac
 LINKER="$LINKER --embed-file=$STAGE@/usr/include"
 
