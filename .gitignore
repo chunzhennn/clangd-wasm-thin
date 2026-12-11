@@ -1,7 +1,7 @@
 # toolchain + build tree (~6 GB)
 /.build/
 
-# build output (48 MB wasm — publish it as a release artifact instead)
+# build output (36.9 MB wasm — publish it as a release artifact instead)
 /public/wasm/
 
 # demo server

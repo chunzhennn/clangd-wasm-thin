@@ -1,87 +1,60 @@
 # Benchmarks
 
-All numbers in this repo come from the same machine and the same LLVM revision; only the build
-flags differ. Nothing here is extrapolated.
-
-## Test setup
+## Setup
 
 | | |
 | --- | --- |
-| CPU | 16 cores (AMD Ryzen 9 7950X class), 26 GB RAM, 8 GB swap |
-| OS | Linux 6.x, NVMe |
-| Browser | Chrome 155 (headless), same flags for every run |
-| Server | `nginx` container on localhost; assets served with gzip and `cache-control: immutable` |
-| Measurement | Chrome DevTools Protocol: `Performance.getMetrics` for CPU time, `Memory.getDOMCounters`/`SystemInfo` for RSS, `performance.now()` marks in the page for latencies |
-| Scenario | a workspace with `main.cpp` including `<iostream> <string> <vector> <map> <algorithm>` (~16 lines), diagnostics requested for line 11 |
+| CPU | 16 cores, 26 GB RAM, no other load |
+| Browser | headless Chrome, fresh profile per run (no HTTP or V8 code cache) |
+| Harness | [the demo](../demo/serve.mjs): `didOpen` a `main.cpp` that includes `<iostream> <string> <vector> <map> <algorithm>`, wait for the first `publishDiagnostics` |
+| Measurement | `performance.now()` in the page, wall clock |
+| Served from | localhost, so the numbers are instantiation + clangd, not network |
 
-Two knobs make the variants comparable:
+Everything below is a same-harness comparison: the three builds are dropped into the same
+`public/wasm/` directories and measured by the same run, one at a time.
 
-- the wasm is byte-identical except for the optimization mode being tested;
-- the browser profile is fresh for every run (no HTTP cache, no V8 code cache), so "first
-  analysis" really is cold.
+## Results
 
-`taskset -c 0,1` reproduces the "2-core laptop" column.
-
-## Headline numbers
-
-| | upstream `build.sh` | this repo, Asyncify | this repo, JSPI |
+| | upstream `build.sh` | **this repo, JSPI** | **this repo, scoped Asyncify** |
 | --- | --- | --- | --- |
-| `clangd.wasm` | 121 MB | 69.1 MB | **48.0 MB** |
-| gzip −9 | 24.9 MiB | 16.4 MiB | **11.4 MiB** |
+| `clangd.wasm` | 121 MB | **36.9 MB** | **36.9 MB** |
+| gzip −9 / brotli −9 | 24.9 MiB / — | **9.8 MiB / 8.0 MiB** | **9.8 MiB / 8.0 MiB** |
+| `data` section | 77.7 MB | **18.5 MB** | **18.5 MB** |
+| `code` section | 43.1 MB | **18.3 MB** | **18.3 MB** |
 | `INITIAL_MEMORY` | 2 GiB | 512 MiB | 512 MiB |
-| Asyncify instrumentation | yes | yes | **no** |
-| click → clangd ready (wasm cached) | 917 ms | 467 ms | **420 ms** |
-| click → first diagnostic | 5.23 s | 5.06 s | **2.59 s** |
-| CPU time spent on that analysis | 49.7 s | 46.4 s | **18.7 s** |
-| edit a line (5 headers) | — | 234–240 ms | **89–150 ms** |
-| replace the whole file | — | 236–451 ms | **150–182 ms** |
-| completion / hover round trip | — | 44–93 ms | **32–69 ms** |
-| renderer RSS with clangd | 1.94 GB | 1.80 GB | **1.76 GB** |
-| renderer RSS without clangd | 1.29 GB | 1.21 GB | 1.21 GB |
-| TS+Python ready (no clangd) | 0.72 s | 0.68 s | 0.68 s |
+| boot (`clangd ready`) | 630 ms | **180 ms** | **180 ms** |
+| first diagnostic | 3.9 s | **2.1 s** | **2.1 s** |
 
-The 121 MB → 69 MB step is sysroot pruning + 512 MiB initial memory + no assertions; the
-69 MB → 48 MB step is JSPI. Both are described in [internals.md](internals.md).
+The two variants are within a few KB of each other and identical in timing — scoped Asyncify is
+not a slower fallback, it is the same build with a different suspend mechanism.
 
 ## Where the 121 MB went
 
 ```
 121.0 MB  upstream build
- −46.7 MB  pruned sysroot (6 copies of the headers -> 1) + no -sASSERTIONS
-          = 74.3 MB (this repo, before the final Binaryen pass)
- − 5.2 MB  wasm-opt -Oz over the linked module (-7%)
-          = 69.1 MB (Asyncify variant)
- −21.1 MB  -sJSPI instead of -sASYNCIFY
-          = 48.0 MB (JSPI variant)
+ −46.7 MB  one copy of the sysroot instead of five, and no -sASSERTIONS
+ − 5.2 MB  wasm-opt -Oz over the linked module
+          = 69.1 MB  (un-scoped Asyncify)
+ −21.1 MB  JSPI instead of un-scoped Asyncify
+          = 48.0 MB  (JSPI, -Os, the whole clang builtin header directory)
+ − 7.4 MB  only the Wasm builtin headers (272 files -> 35)
+ − 2.1 MB  -Oz + ThinLTO instead of -Os (40.6 MB -> 38.5 MB)
+ − 1.6 MB  the final wasm-opt -Oz pass (38.5 MB -> 36.9 MB)
+          = 36.9 MB  (both variants)
 ```
 
-The data segments tell the same story: 77.7 MB embedded in the upstream build, **25.9 MB** here.
+## The first diagnostic is one preamble build
 
-## 2 cores (`taskset -c 0,1`)
-
-| | JSPI |
-| --- | --- |
-| page → TS/Python ready | 2.31 s |
-| click → clangd ready | 1.78 s |
-| click → first diagnostic | 9.35 s |
-| single-line edit | 295–702 ms |
-
-A slow machine is dominated by the preamble build (1.8 s even before), so the win from
-removing Asyncify matters more there, not less — and it is also the part that a host
-application can hide completely by warming clangd up while the page is idle (in our editor
-that takes the first click from 2.5 s to **59 ms**).
+Of the 2.1 s, roughly 1.9 s is clangd preprocessing the five headers into an 11 MB PCH. Reopening
+the same file takes about 0.1 s because clangd caches the preamble per file, so the cost is paid
+once per file and not per edit.
 
 ## Reproducing
-
-The demo prints the two numbers that matter:
 
 ```bash
 ./scripts/build.sh && node demo/serve.mjs
 # open http://localhost:8080/demo/, press "Analyze"
-# log: "boot: 420 ms", "first diagnostics: 2600 ms"
+# log: "boot: 180 ms | first diagnostics: 2100 ms"
 ```
 
-For end-to-end page metrics, drive Chrome with the DevTools Protocol and read
-`Performance.getMetrics` before/after the interaction — that is how the table above was
-produced (same approach as `PerformanceObserver` with `TaskAttributionTiming`, but with CPU
-time in seconds instead of wall time, which is much less noisy on a busy machine).
+The demo prints both numbers; swap the payload under `public/wasm/` to compare another build.

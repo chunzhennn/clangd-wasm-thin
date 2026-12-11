@@ -3,26 +3,15 @@
 What changed relative to [clangd-in-browser](https://github.com/guyutongxue/clangd-in-browser),
 why it is safe, and what did **not** work.
 
-## 1. Sysroot pruning
+## 1. Sysroot and builtin header pruning
 
-clangd resolves `#include <vector>` through the sysroot that is embedded in the module with
-`--embed-file`. The released `wasi-sysroot-29.0` contains:
+clangd resolves `#include <vector>` through a sysroot embedded in the module with
+`--embed-file`. The released `wasi-sysroot` ships the same C++ headers five times, once per
+target directory (`wasm32-wasi`, `wasm32-wasi-threads`, `wasm32-wasip1`,
+`wasm32-wasip1-threads`, `wasm32-wasip2`) — 85 MB of text. Upstream embeds all of it, so all of
+it becomes wasm data segments that the module loader parses at startup.
 
-```
-include/wasm32-wasi           17 MB   ← libc++ + libc for the default target
-include/wasm32-wasi-threads   17 MB
-include/wasm32-wasip1         17 MB
-include/wasm32-wasip1-threads 17 MB
-include/wasm32-wasip2         17 MB
-include/c++                    8 KB   ← v1 inside each of the above
---------------------------------------------------
-total                         85 MB
-```
-
-Every target directory carries the same libc++ headers again (they are the bulk of the 17 MB).
-Upstream embeds the whole `include/` tree: 85 MB of text, of which 77.7 MB lands in the wasm
-data segments, and all of it is parsed by the module loader at startup. Only one copy is reachable,
-because clangd's `.clangd` file adds
+Only one copy is reachable, because clangd's `.clangd` file adds
 
 ```
 -isystem/usr/include/wasm32-wasi/c++/v1
@@ -30,103 +19,123 @@ because clangd's `.clangd` file adds
 -isystem/usr/include/wasm32-wasi
 ```
 
-so this build stages only `include/wasm32-wasi` (17 MB), adds clang's builtin headers
-(`lib/clang/21/include`, ~8 MB: `stddef.h`, `stdarg.h`, intrinsics) and embeds 25 MB — data
-segments drop from 77.7 MB to 25.9 MB. Nothing becomes unreachable: the surviving tree is the
-same one the `-isystem` flags point at, and it is self-contained.
+so this build stages only `include/wasm32-wasi` (12.8 MB).
+
+The other half is clang's own resource directory (`lib/clang/21/include`), which is a flat mix of
+generic C/std headers and target intrinsics: x86 AVX/AVX-512/SSE, ARM NEON/SVE, PowerPC AltiVec,
+Hexagon, MIPS, LoongArch, RISC-V, OpenCL, HLSL, CUDA/HIP. On `wasm32-wasi` none of those can be
+included by anything, so they are simply dead weight — 7.65 MB of the directory is intrinsics, and
+only the 35 generic headers (`stddef.h`, `stdarg.h`, `stdint.h`, `limits.h`, `float.h`,
+`stdatomic.h`, …, plus `wasm_simd128.h`) are kept.
+
+The data segments drop from 77.7 MB to 18.5 MB. Nothing reachable becomes unavailable: the
+surviving tree matches the `-isystem` paths and the target's own builtin headers.
 
 ## 2. Memory
 
 `-sINITIAL_MEMORY=512MB` (upstream: `2GB`) with `-sALLOW_MEMORY_GROWTH -sMAXIMUM_MEMORY=4GB`.
-The module imports its memory (pthreads), so the host page has to provide a `SharedArrayBuffer`
-of at least the declared initial size at instantiation time. 512 MiB is enough for clangd to
-start and index a small workspace, and the heap grows on demand afterwards; 2 GiB up front is a
-hard requirement that many devices cannot satisfy.
+The module imports its memory (pthreads), so the host page has to provide a `SharedArrayBuffer` of
+at least the declared initial size at instantiation time. 512 MiB is enough for clangd to start and
+index a small workspace, and the heap grows on demand afterwards; 2 GiB up front is a hard
+requirement that many devices cannot satisfy.
 
-## 3. JSPI instead of Asyncify
+## 3. JSPI — and scoped Asyncify
 
 `patches/wait-stdin.patch` turns clangd's blocking read into
 
-```cpp
+```c
 EM_ASYNC_JS(void, waitForStdin, (), { await Module.stdinReady(); })
 ```
 
 which Emscripten implements in one of two ways:
 
-- **Asyncify** (`-sASYNCIFY`): every function in the module is rewritten into a state machine
-  that can unwind its stack into a side buffer and rewind it later. Correct everywhere, but it
-  adds code to every function and a check to every call, and the unwind buffer costs memory.
 - **JSPI** (`-sJSPI`, Emscripten maps it to `ASYNCIFY=2`): the engine itself can suspend a wasm
   stack on a JS promise. No instrumentation, no unwind buffer, nothing added to the hot path.
+  Supported in Chrome/Edge 137+.
+- **Asyncify** (`-sASYNCIFY`): the module is rewritten into a resumable state machine. Plain
+  `-sASYNCIFY` does this to *every* function, because it conservatively assumes an indirect call
+  could reach `waitForStdin()` from anywhere — that is the ~21 MB of extra code (43 MB code
+  section) and the reason the unscoped build is slower on every request.
 
-Both suspends happen at the same `await`, so the source patch is identical — only the link flag
-changes (`scripts/02-clangd.sh`, `VARIANT`).
+In clangd, `waitForStdin()` is only ever reached on one synchronous call chain:
 
-Why it matters beyond size: clangd's `read()` sits on the hot path of *every* LSP message, and
-the AST/preamble work is thousands of nested calls. With Asyncify the machine spends ~2.5x the
-CPU on the same analysis (46.4 s vs 18.7 s on the 5-header file from the benchmarks).
+```
+main -> clangdMain -> ClangdLSPServer::run -> (PathMappingTransport::loop ->) JSONTransport::loop -> readLine -> waitForStdin
+```
 
-Browser support: JSPI shipped in Chrome/Edge 137. Firefox and Safari do not have it yet, which is
-why `VARIANT=asyncify` exists.
+so `VARIANT=asyncify` adds `-sASYNCIFY_IGNORE_INDIRECT` and
+`-sASYNCIFY_ADD='["main","*clangdMain*","*PathMappingTransport::loop*"]'` to instrument just
+that chain. Under ThinLTO `clangdMain` and `ClangdLSPServer::run` are inlined into `main` (which
+appears as `main`, not `__main_argc_argv`, in the wasm names section), so listing `"main"` is
+essential; the wildcard entries keep it working when inlining differs between builds.
 
-## 4. Smaller details
+The scoped build lands within a few KB of JSPI in size and at the same boot and analysis times,
+so it is a real fallback for engines without JSPI rather than a compromise.
+
+## 4. `-Oz`, ThinLTO, and no clang-tidy static analyzer
+
+- **Compile with `-Oz` and ThinLTO.** CMake's `MinSizeRel` passes `-Os`; overriding
+  `CMAKE_C_FLAGS_MINSIZEREL`/`CMAKE_CXX_FLAGS_MINSIZEREL` to `"-Oz -DNDEBUG"` and enabling
+  `-DLLVM_ENABLE_LTO=Thin` lets LLVM deduplicate and inline across translation units while
+  optimizing for size. `-Wl,--thinlto-cache-dir=$BUILD/lto.cache` caches backend codegen, so
+  switching variants relinks instead of recompiling.
+- **`-DCLANG_TIDY_ENABLE_STATIC_ANALYZER=OFF`.** Setting only
+  `-DCLANG_ENABLE_STATIC_ANALYZER=OFF` is not enough: clang-tidy checks its own CMake option and
+  still pulls the static analyzer libraries into the link.
+
+## 5. Smaller details
 
 - `-sASSERTIONS` off (upstream leaves it on; it is a debugging aid).
 - `-sSTACK_SIZE=256kB`, `-sPTHREAD_POOL_SIZE='Math.max(navigator.hardwareConcurrency, 8)'`
   (unchanged from upstream).
-- A second, explicit `wasm-opt -Oz --all-features` pass over the linked module: −7%.
+- `ccache` is wired into CMake (`CMAKE_{C,CXX}_COMPILER_LAUNCHER`) in both build scripts when it
+  is installed.
+- `scripts/03-optimize.sh` reports raw, gzip-9 and Brotli-9 sizes after the final `wasm-opt -Oz`.
 - The glue and the wasm keep their file names (the glue spawns pthread workers with
   `new URL("clangd.js", import.meta.url)`); hash the directory if you need cache busting.
 
 ## Negative results
 
-Things that sound like optimizations and are not, in this workload. All measured the same way as
-the numbers above.
+Things that sound like optimizations and are not, in this workload.
 
-### `Release` (`-O2`) instead of `MinSizeRel` (`-Os`)
+### `Release` (`-O2`) instead of `-Os`
 
-| | `-Os` (shipped) | `-O2` |
-| --- | --- | --- |
-| wasm | 48.0 MB | 61.1 MB |
-| first diagnostic | 2.52–2.88 s | **3.41–3.48 s** |
-| CPU for the analysis | 18.8–20.2 s | **25.5 s** |
-| single-line edit | 89–188 ms | 196–247 ms |
+A `-O2` build of the same clangd is both bigger (61 MB) and slower on the first analysis (3.4 s
+instead of 2.6 s): V8 spends its time on baseline compilation and instruction cache, and a parser
+that is dominated by template instantiation does not get that back from better codegen.
 
-A wasm module is compiled again by the engine (baseline + tier-up). 23% more code costs more
-than `-O2` buys back for a parser that is already dominated by template instantiation.
-**Smaller is faster here.**
+But the trend does not continue downwards either: `-Oz` + ThinLTO (36.9 MB) is a little slower on
+cold start than `-Os` (48 MB), so at that point it is a size/latency tradeoff, not a free win.
 
 ### `wasm-opt -O3` instead of `-Oz`
 
-Same `-Os` build, different final pass: 2.95 s first diagnostic vs 2.52–2.88 s for `-Oz`, CPU
-identical. Stick with `-Oz`.
+Same build, different final pass: no faster, occasionally slower. Stick with `-Oz`.
 
 ### `--background-index=0`
 
-clangd's background indexer kicks in right after the preamble is built ("Indexing c++23 standard
-library…"). Disabling it changed nothing measurable (2.91 s vs 2.79–2.88 s, edits unchanged) —
-the indexer runs *after* the diagnostics are published, and on more than two cores it does not
-steal meaningful time. It stays on.
+clangd's background indexer starts right after the preamble ("Indexing c++23 standard library…").
+Disabling it changed nothing measurable in the first diagnostic or in edits, so it stays on.
 
 ### `-sPROXY_TO_PTHREAD`
 
 Idea: run `main()` on a pthread so the worker's JS main thread stays free. It breaks this
-integration: the `FS.streams[0]` override that provides stdin is installed on the JS main
-thread's filesystem, and the pthread that actually runs `clangd` has its own FS instance, so
-clangd sees no input and dies with `Transport error: I/O error` immediately after `initialize`.
+integration: the `FS.streams[0]` override that provides stdin is installed on the JS main thread's
+filesystem, and the pthread that actually runs `clangd` has its own FS instance, so clangd sees no
+input and dies with `Transport error: I/O error` right after `initialize`.
 
-### Dropping Asyncify *without* JSPI (SharedArrayBuffer + `Atomics.wait`)
+### Dropping the async stdin bridge entirely (SharedArrayBuffer + `Atomics.wait`)
 
-Idea: let the worker really block on a `SharedArrayBuffer` ring buffer. The build works (48 MB)
-and clangd starts, but every request then stalls for ~20 s: once `main()` parks in `Atomics.wait`,
-the worker's JS main thread never returns to its event loop, and Emscripten's cross-thread
-machinery (mailbox wake-ups, `Atomics.waitAsync`, `_proc_exit` proxying) needs it. First
-diagnostic went from 5 s to 164 s. JSPI is the way to get this without instrumentation.
+Idea: let the worker really block on a `SharedArrayBuffer` ring buffer, with no JSPI and no
+Asyncify. The build works and clangd starts, but every request then stalls for ~20 s: once
+`main()` parks in `Atomics.wait`, the worker's JS main thread never returns to its event loop, and
+Emscripten's cross-thread machinery (mailbox wake-ups, `Atomics.waitAsync`, `_proc_exit`
+proxying) needs it. Use JSPI, or scoped Asyncify where JSPI is unavailable.
 
 ## Build system notes
 
-- Two passes are unavoidable: the first one produces `build/lib/clang/21/include` (clang's
-  builtin headers), which must exist *before* the `--embed-file` link.
-- Switching `VARIANT` only recompiles the patched `JSONTransport.cpp` and relinks (~2 min).
-- `ROOT` holds emsdk, wasi-sysroot, LLVM sources, the native tablegens, the build tree and
-  Binaryen: ~6 GB after a full build.
+- Two passes are unavoidable: pass 1 builds only the `clang-resource-headers` target to produce
+  `build/lib/clang/21/include`, which must exist *before* the pass 2 `--embed-file` link.
+- Switching `VARIANT` relinks using the cached ThinLTO backend artifacts (`$BUILD/lto.cache`)
+  instead of recompiling.
+- `ROOT` holds emsdk, wasi-sysroot, LLVM sources, the native tablegens, the build tree, the
+  ThinLTO cache and Binaryen.

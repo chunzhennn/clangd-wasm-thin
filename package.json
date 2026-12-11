@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "clangd 21 for the browser, 48 MB instead of 121 MB",
+  "description": "clangd 21 for the browser, 36.9 MB instead of 121 MB",
   "license": "MIT",
   "scripts": {
     "build": "./scripts/build.sh",

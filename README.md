@@ -1,6 +1,6 @@
 # clangd.wasm-thin
 
-**clangd 21 in the browser — 48 MB instead of 121 MB, and 2x faster on the first analysis.**
+**clangd 21 in the browser — 36.9 MB instead of 121 MB.**
 
 [clangd](https://clangd.llvm.org) normally runs as a native process next to your editor.
 [guyutongxue/clangd-in-browser](https://github.com/guyutongxue/clangd-in-browser) showed that it
@@ -11,35 +11,37 @@ The catch is the payload: the upstream `build.sh` produces a **121 MB** wasm (90
 older releases), needs a **2 GiB** `SharedArrayBuffer` up front, and instruments the whole
 module with **Asyncify** just to make `read(0, …)` block.
 
-This repo is a build of the same clangd 21 that fixes all three, without changing a single
-line of clang's behaviour:
+This repo is a build of the same clangd 21 that fixes all three (and trims dead headers and
+code with `-Oz` + ThinLTO), without changing a single line of clang's behaviour:
 
-| | upstream `build.sh` | **clangd.wasm-thin (JSPI)** | delta |
-| --- | --- | --- | --- |
-| `clangd.wasm` | 121 MB | **48.0 MB** | **−60%** |
-| `clangd.wasm` (gzip −9) | 24.9 MiB | **11.4 MiB** | **−54%** |
-| initial memory | 2 GiB | **512 MiB** | −75% |
-| first analysis of a 5-header file | 5.2 s | **2.6 s** | **−50%** |
-| CPU spent on it | 49.7 s | **18.7 s** | −62% |
-| peak renderer RSS | 1.94 GB | **1.76 GB** | −9% |
-| bytes of code instrumented by Asyncify | all | **none** | — |
+| | upstream `build.sh` | **clangd.wasm-thin** |
+| --- | --- | --- |
+| `clangd.wasm` | 121 MB | **36.9 MB** (−70%) |
+| `clangd.wasm` (gzip −9 / brotli −9) | 24.9 MiB / — | **9.8 MiB / 8.0 MiB** |
+| initial memory | 2 GiB | **512 MiB** |
+| demo: boot → first diagnostic | 630 ms → 3.9 s | **180 ms → 2.1 s** |
+| Asyncify instrumentation | every function | **none** (JSPI) / **stdin-wait chain** (fallback) |
 
-Measured on 16 cores / Chrome 155 / localhost, same LLVM revision, same sysroot content —
-see [docs/benchmarks.md](docs/benchmarks.md) for the methodology and the full numbers
-(including the Asyncify variant of this repo and a 2-core machine).
+Both variants come out at the same size and speed, so the choice is only about engine support:
+JSPI needs Chrome/Edge 137+, the scoped Asyncify build runs everywhere. Measured with
+[the demo](#try-it) on 16 cores, headless Chrome, fresh profile; see
+[docs/benchmarks.md](docs/benchmarks.md) for the methodology and the size breakdown.
 
 ## What is different
 
-### 1. Only one copy of the standard library is embedded (121 MB → 69 MB)
+### 1. One copy of the standard library + Wasm-only builtin headers (data: 77.7 MB → 18.5 MB)
 
 clangd needs the C++ headers at runtime, so the build embeds a sysroot into the module with
-`--embed-file`. The released `wasi-sysroot` ships **six** copies of the same headers
-(`include/c++/v1` plus one under each target triple), 85 MB in total. Upstream embeds the whole
-directory, which puts ~78 MB of duplicate header text into the wasm data segments.
+`--embed-file`. The released `wasi-sysroot` ships **five** copies of the same C++ headers, one
+under each target triple, 85 MB in total. Upstream embeds the whole directory, putting ~78 MB of
+duplicate header text into the wasm data segments.
 
-This build embeds only `include/wasm32-wasi` (17 MB) plus clang's own builtin headers (~8 MB).
-The data segments drop from 77.7 MB to 25.9 MB. Nothing is lost: the flags clangd is configured
-with point at the surviving copy.
+This build stages only `include/wasm32-wasi` (12.8 MB of C/C++ headers) and prunes clang's
+builtin resource headers (`lib/clang/21/include`, 7.65 MB / 272 files) down to the 35 generic
+C/std headers plus `wasm_simd128.h` (201 KB), dropping x86/ARM/PPC/Hexagon/MIPS/RISC-V/GPU
+intrinsics that cannot be used on `wasm32-wasi`. The wasm data segments drop from **77.7 MB**
+to **18.5 MB**. Nothing reachable is lost: the flags clangd is configured with point at the
+surviving copy.
 
 ### 2. `INITIAL_MEMORY` is 512 MiB, not 2 GiB (memory)
 
@@ -47,36 +49,37 @@ with point at the surviving copy.
 but a device no longer has to reserve a 2 GiB `SharedArrayBuffer` before it can start. On a
 phone that is the difference between "opens" and "the tab reloads".
 
-### 3. JSPI instead of Asyncify (69 MB → 48 MB, 2x faster)
+### 3. JSPI — and scoped Asyncify for non-JSPI browsers (code: 43.1 MB → 18.3 MB)
 
 clangd's `JSONTransport` does a blocking `read()` on stdin. In a browser there is nothing to
 block on, so upstream patches clangd to call into JavaScript and resumes the wasm stack once
-input arrives. The upstream patch relies on **Asyncify**, which rewrites *every function* in the
-module into a resumable state machine.
+input arrives. Upstream uses un-scoped **Asyncify**, which rewrites *every function* in the
+module into a resumable state machine — ~21 MB of extra code, plus a state-machine check on
+every call.
 
-Modern engines can suspend a wasm stack directly: [JSPI](https://github.com/WebAssembly/js-promise-integration)
-(`-sJSPI` in Emscripten, Chrome/Edge 137+). The same patch — literally the same
-[`patches/wait-stdin.patch`](patches/wait-stdin.patch) — works unchanged, because the suspend
-point is an `await` either way. The instrumentation disappears:
+- **JSPI** (`-sJSPI`, Chrome/Edge 137+): the engine suspends the wasm stack directly on a JS
+  promise. The same [`patches/wait-stdin.patch`](patches/wait-stdin.patch) works unchanged, with
+  zero instrumentation.
+- **Scoped Asyncify** (`VARIANT=asyncify`, for Firefox/Safari and engines without JSPI): instead
+  of instrumenting every function, the build passes `-sASYNCIFY_IGNORE_INDIRECT` and
+  `-sASYNCIFY_ADD` limited to the synchronous stdin-wait call chain (`main` → `clangdMain` →
+  `Transport::loop`). That brings the Asyncify build down to **36.9 MB** — within a few KB of
+  JSPI — and to the same boot and analysis times.
 
-| | Asyncify | JSPI |
-| --- | --- | --- |
-| wasm | 69.1 MB | **48.0 MB** |
-| first analysis | 5.1 s | **2.6 s** |
-| CPU for that analysis | 46.4 s | **18.7 s** |
-| single-line edit round trip | 234–240 ms | **89–150 ms** |
+### 4. `-Oz`, ThinLTO, and no clang-tidy static analyzer
 
-That is not a warm-up artefact: clangd re-parses on every edit, so the instrumented code sits on
-the hot path of everything it does.
-
-`VARIANT=asyncify ./scripts/build.sh` produces the classic build for engines without JSPI
-(Firefox/Safari as of 2026) — same optimizations 1 and 2 apply, it is the 69 MB column above.
+- `MinSizeRel` is overridden from `-Os` to `-Oz` (matching `wasm-opt -Oz`), and
+  `-DLLVM_ENABLE_LTO=Thin` enables cross-TU inlining and dead-code elimination (with
+  `-Wl,--thinlto-cache-dir` so switching variants relinks in ~78 seconds).
+- `-DCLANG_TIDY_ENABLE_STATIC_ANALYZER=OFF` pairs with `-DCLANG_ENABLE_STATIC_ANALYZER=OFF` so
+  clang-tidy does not pull static analyzer libraries back into the link.
 
 ## Build
 
-Requirements: Linux x86_64, ~8 GB of disk, `git cmake ninja python3 curl`, and patience —
-a from-scratch build is ~30–40 minutes (toolchain download + LLVM compile). Subsequent variant
-builds are ~5 minutes because they reuse the object files.
+Requirements: Linux x86_64, ~8 GB of disk, `git cmake ninja python3 curl` (plus `ccache` if you
+want fast rebuilds — auto-detected), and patience — a from-scratch build is ~30–40 minutes
+(toolchain download + LLVM compile). Subsequent variant builds take ~1.5 minutes because they
+reuse the ThinLTO bitcode objects and LTO cache.
 
 ```bash
 ./scripts/build.sh                    # JSPI build  -> public/wasm/jspi/
@@ -162,20 +165,18 @@ suspended read can end up waiting for input that is already queued.
 
 ## Performance notes
 
-- **Cold start is dominated by the preamble.** Opening a file with `<iostream> <string>
-  <vector> <map> <algorithm>` spends ~1.8 s of the ~2.6 s compiling those headers into a
-  preamble (11 MB of PCH). clangd caches it per file, so closing and reopening the same file is
-  ~100 ms. If you control the host app, warm the file up while the page is idle and the first
-  real click becomes ~60 ms.
-- **Smaller is faster here.** A `Release` (`-O2`) build of the same clangd is 61 MB and *slower*
-  (3.4 s first analysis, 25.5 s CPU) — V8 spends its time on baseline compilation and i-cache,
-  not on peak code quality. `-Oz` everywhere, including the final `wasm-opt` pass, is the
-  optimum. Numbers and the other failed experiments are in
-  [docs/internals.md](docs/internals.md#negative-results).
+- **Cold start is one preamble build.** Almost all of the 2.1 s is clangd preprocessing the
+  five standard headers into an 11 MB PCH. clangd caches the preamble per file, so opening the
+  file again is ~0.1 s; a host application can also warm it up while the page is idle.
+- **Smaller code is not automatically faster here.** `-O2` makes the module bigger *and* slower
+  (V8 spends its time on baseline compilation), but going below `-Os` costs a little latency:
+  `-Oz` + ThinLTO saved 23% of the payload for ~10% slower cold start. The file is a tradeoff,
+  not a free win. Numbers are in [docs/internals.md](docs/internals.md#negative-results).
 
 ## Limitations
 
-- JSPI needs Chrome/Edge 137+. Use `VARIANT=asyncify` for everything else.
+- JSPI needs Chrome/Edge 137+. Use `VARIANT=asyncify` for everything else (same 36.9 MB size
+  and matching runtime performance thanks to scoped Asyncify).
 - The preamble cache is per session. Every page load re-parses the headers (see above).
 - `crossOriginIsolated` is mandatory (pthreads ⇒ `SharedArrayBuffer`).
 - One clangd per tab; there is no `SharedWorker` sharing yet.

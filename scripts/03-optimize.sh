@@ -2,8 +2,8 @@
 # Phase 3 — a second Binaryen pass over the linked module.
 #
 # Emscripten already runs Binaryen internally, but an explicit -Oz pass over the
-# whole module still shaves ~7% (74.3 MB -> 69.1 MB on the Asyncify variant,
-# 49.8 MB -> 48.0 MB on the JSPI one).
+# whole module still shaves ~4% (38.5 MB -> 36.9 MB on both the JSPI and
+# scoped-Asyncify variants).
 #
 # -Oz, not -O3: this workload is much faster when the module is smaller,
 # because V8 spends its time on baseline compilation and the instruction cache,
